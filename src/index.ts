@@ -92,10 +92,14 @@ interface ProviderAccounts {
  * the quota pool — dropping it would render two indistinguishable rows.
  */
 function formatAccountLabel(account: OAuthAccountSummary): string {
-	const base =
-		account.email || account.accountId || account.projectId || account.enterpriseUrl || `credential #${account.credentialId}`;
+	const base = accountName(account);
 	const org = account.orgName || account.orgId;
 	return org && org !== base ? `${base} (${org})` : base;
+}
+
+/** The account's own identifier, without the org that qualifies it. */
+function accountName(account: OAuthAccountSummary): string {
+	return account.email || account.accountId || account.projectId || account.enterpriseUrl || `credential #${account.credentialId}`;
 }
 
 /**
@@ -776,27 +780,48 @@ async function runAccountsCommand(
 /** `ui.setStatus` key; omp renders it in the status line's `status` segment, or below the bar. */
 const STATUS_KEY = "account-switcher";
 
+/** `${sessionId}\0${provider}` pairs whose account was resolved ahead of the first request; once each. */
+const resolvedAhead = new Set<string>();
+
 /**
  * Status-line text: the account serving the current model's provider, marked
  * `pinned` when it is this session's pin and `failed over` when the pin's
  * account failed and another one serves. Cleared for providers without OAuth
- * accounts and before the session has used one. Extensions get no model-change
- * event, so a model switch shows up at the next turn.
+ * accounts. Extensions get no model-change event, so a model switch shows up
+ * at the next turn.
+ *
+ * Before the session's first request no account is active yet: core picks one
+ * when the request resolves its key, ranking the accounts by usage. Only that
+ * resolution can tell which account it is, so it runs here ahead of time, in
+ * the background, with the same model and session the request will use. It
+ * records the account as the session's (automatic) choice, which the first
+ * request then keeps, like any account it picked itself.
  */
 function showActiveAccount(ctx: ExtensionContext, hardPins: HardPins): void {
 	if (!ctx.hasUI) return;
-	const provider = ctx.model?.provider;
+	const model = ctx.model;
 	const auth = ctx.modelRegistry.authStorage;
 	const sessionId = ctx.sessionManager.getSessionId();
-	const active = provider ? auth.oauth.accounts(provider, sessionId).find(account => account.active) : undefined;
-	if (!provider || !active) {
+	const accounts = model ? auth.oauth.accounts(model.provider, sessionId) : [];
+	const active = accounts.find(account => account.active);
+	if (!model || !active) {
 		ctx.ui.setStatus(STATUS_KEY, undefined);
+		const key = `${sessionId}\0${model?.provider}`;
+		if (model && accounts.length > 0 && !resolvedAhead.has(key)) {
+			// Once per session and provider: a resolution that leaves no account
+			// active (an env or config key wins) must not retry on every refresh.
+			resolvedAhead.add(key);
+			void ctx.modelRegistry
+				.getApiKeyWithCredentialForProvider(model.provider, sessionId, { modelId: model.id, baseUrl: model.baseUrl })
+				.catch(() => undefined)
+				.then(() => showActiveAccount(ctx, hardPins));
+		}
 		return;
 	}
-	const pinKey = hardPins.identityKey(provider, sessionId);
+	const pinKey = hardPins.identityKey(model.provider, sessionId);
 	const mark =
-		pinKey === undefined ? "" : identityKeyOf(auth, provider, active.credentialId) === pinKey ? " · pinned" : " · failed over";
-	ctx.ui.setStatus(STATUS_KEY, `${formatAccountLabel(active)}${mark}`);
+		pinKey === undefined ? "" : identityKeyOf(auth, model.provider, active.credentialId) === pinKey ? " · pinned" : " · failed over";
+	ctx.ui.setStatus(STATUS_KEY, `${accountName(active)}${mark}`);
 }
 
 export default function accountSwitcher(pi: ExtensionAPI): void {
