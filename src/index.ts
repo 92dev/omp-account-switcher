@@ -16,16 +16,22 @@
  *
  * The pin holds until the pinned account really fails. `sessions.pin` alone is
  * only a preference: core skips a pinned account that carries a usage block
- * (set by a 429, or by a usage report that reads a window as spent — including
- * a stale block after the quota was reset early), serves from a sibling, and
- * records that sibling as the session's account, dropping the pin for good.
- * So pinning clears the account's blocks and pairs the pin with
- * `sessions.restrict`, which removes every other account from selection,
- * rotation, and fallback. Two rules then run on provider errors
- * ({@link handleProviderError}): an error that leaves a new block on the
- * pinned account lifts the lock so core can rotate through the other
- * accounts, and once every other account is blocked too the session goes back
- * to the pinned account.
+ * (set by a 429, or by a usage report that reads a window as spent), serves
+ * from a sibling, and records that sibling as the session's account, dropping
+ * the pin for good. So pinning clears the account's blocks and pairs the pin
+ * with `sessions.restrict`, which removes every other account from selection,
+ * rotation, and fallback.
+ *
+ * A restricted session cannot fail over, so core answers a usage limit on the
+ * pinned account by waiting out the reset, switching to a fallback model, or
+ * ending the turn. {@link releaseOnError} therefore lifts the lock as soon as a
+ * reply from the pinned account ends in an error, before core records the
+ * failure: a usage limit, policy denial, or auth failure then blocks the pinned
+ * account and core moves the same turn to a sibling. Once core has settled the
+ * failure, {@link settlePins} decides: no block on the pinned account and no
+ * other account serving → lock again; blocked while another account is free →
+ * stay on the account that took over until that one fails too; every other
+ * account blocked → back to the pinned account.
  * The pin is recorded in the session file and re-applied on resume;
  * `/accounts unpin` drops it.
  */
@@ -246,7 +252,7 @@ function identityKeyOf(auth: AuthStorage, provider: string, credentialId: number
  */
 class HardPins {
 	/** `${sessionId}\0${provider}` -> pin. */
-	#pins = new Map<string, { identityKey: string; lease?: SessionRestrictionLease }>();
+	#pins = new Map<string, { identityKey: string; lease?: SessionRestrictionLease; failoverAnnounced?: true }>();
 
 	identityKey(provider: string, sessionId: string): string | undefined {
 		return this.#pins.get(`${sessionId}\0${provider}`)?.identityKey;
@@ -259,6 +265,14 @@ class HardPins {
 	providers(sessionId: string): string[] {
 		const prefix = `${sessionId}\0`;
 		return [...this.#pins.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+	}
+
+	/** True once per failover: the first call after the lock came off. */
+	announceFailover(provider: string, sessionId: string): boolean {
+		const pin = this.#pins.get(`${sessionId}\0${provider}`);
+		if (!pin || pin.lease || pin.failoverAnnounced) return false;
+		pin.failoverAnnounced = true;
+		return true;
 	}
 
 	/**
@@ -285,8 +299,8 @@ class HardPins {
 		const pin = this.#pins.get(key);
 		if (!pin) return;
 		if (pin.lease) auth.sessions.unrestrict(provider, sessionId, pin.lease);
-		if (keepPin) this.#pins.set(key, { identityKey: pin.identityKey });
-		else this.#pins.delete(key);
+		if (!keepPin) this.#pins.delete(key);
+		else if (pin.lease) this.#pins.set(key, { identityKey: pin.identityKey });
 	}
 
 	/** Re-apply the pins recorded in the session file. The last entry per provider wins. */
@@ -315,47 +329,120 @@ class HardPins {
 	}
 }
 
+/** Block scopes that hold a credential back from every request, whatever model it is for. */
+const CREDENTIAL_WIDE_BLOCK_SCOPES = ["", "auth", "account-policy"];
+
+/** Lock the session back onto its pinned account and make that account the session's explicit pin again. */
+function relock(auth: AuthStorage, hardPins: HardPins, provider: string, sessionId: string, pinned: { id: number; identityKey: string }): void {
+	hardPins.lock(auth, provider, sessionId, pinned.identityKey);
+	auth.sessions.pin(provider, sessionId, pinned.id);
+}
+
 /**
- * Keep a pin honest after a provider error on the current model's provider.
- *
- * Locked: core blocks an account on a usage limit, policy denial, or auth
- * failure, and {@link HardPins.lock} cleared older blocks, so a block on the
- * pinned account means it failed since. Lift the lock and let core fail over.
- * A transient error leaves no block and the lock stays.
- *
- * Lifted: core rotates through the other accounts on its own, blocking each
- * one that fails. Once all of them are blocked nothing is left to try; go back
- * to the account the user chose.
+ * A reply from `provider` ended in an error: lift the lock before core records
+ * the failure. `assistant_message` runs inside the agent loop, ahead of the
+ * turn's end, where core blocks a credential on a usage limit and switches the
+ * turn to a sibling; a session still restricted there has no sibling to switch
+ * to. A locked session can only have been served by the pinned account, so
+ * the error is its error. {@link settlePins} locks again when the error left
+ * the account unblocked.
  */
-function handleProviderError(ctx: ExtensionContext, hardPins: HardPins): void {
-	const provider = ctx.model?.provider;
-	if (!provider) return;
-	const auth = ctx.modelRegistry.authStorage;
+function releaseOnError(ctx: ExtensionContext, hardPins: HardPins, provider: string): void {
 	const sessionId = ctx.sessionManager.getSessionId();
+	if (hardPins.isLocked(provider, sessionId)) hardPins.unlock(ctx.modelRegistry.authStorage, provider, sessionId, true);
+}
+
+interface SettleRules {
+	/**
+	 * The pinned account's provider just reported a failed turn, so a block on a
+	 * still-locked pinned account is that failure's: one {@link releaseOnError}
+	 * did not see, such as a token refresh failing before the request. Off, such
+	 * a block came from a usage report and the lock ignores it.
+	 */
+	liftBlocked: boolean;
+	/**
+	 * Core has finished recording the failure, so an unblocked pinned account
+	 * really is unblocked and may be locked again, unless another account took
+	 * over and still serves. Off before that point: the block may still be on
+	 * its way, and locking now would take the sibling away from core again.
+	 */
+	relockHealthy: boolean;
+}
+
+/**
+ * Apply the pin rules to every provider this session has pinned. Not only the
+ * current model's provider: a failed turn may already have moved to a fallback
+ * model on another provider by the time core reports it.
+ */
+function settlePins(ctx: ExtensionContext, hardPins: HardPins, rules: SettleRules): void {
+	const sessionId = ctx.sessionManager.getSessionId();
+	for (const provider of hardPins.providers(sessionId)) settlePin(ctx, hardPins, provider, sessionId, rules);
+}
+
+function settlePin(ctx: ExtensionContext, hardPins: HardPins, provider: string, sessionId: string, rules: SettleRules): void {
+	const auth = ctx.modelRegistry.authStorage;
 	const identityKey = hardPins.identityKey(provider, sessionId);
 	if (identityKey === undefined) return;
-	const pinned = auth.credentials
+	const locked = hardPins.isLocked(provider, sessionId);
+	const stored = auth.credentials
 		.snapshot()
 		.credentials.find(entry => entry.provider === provider && entry.identityKey === identityKey);
-	if (!pinned) return;
-
-	if (hardPins.isLocked(provider, sessionId)) {
-		if (auth.blocks.list([pinned.id]).length === 0) return;
-		hardPins.unlock(auth, provider, sessionId, true);
-		if (ctx.hasUI) {
-			ctx.ui.notify(`${provider}: pinned account hit a limit or auth error; omp may fail over to another account.`, "warning");
+	if (!stored) {
+		// Logged out or disabled: a lock on it leaves the provider no account to serve from.
+		if (locked) {
+			hardPins.unlock(auth, provider, sessionId, true);
+			if (ctx.hasUI) ctx.ui.notify(`${provider}: pinned account is no longer stored; omp may use the other accounts.`, "warning");
 		}
 		return;
 	}
+	const pinned = { id: stored.id, identityKey };
+	const pinnedBlocks = auth.blocks.list([pinned.id]);
+	if (pinnedBlocks.length === 0) {
+		if (!locked && rules.relockHealthy && !servedElsewhere(auth, provider, sessionId, pinned.id)) {
+			relock(auth, hardPins, provider, sessionId, pinned);
+		}
+		return;
+	}
+	if (locked && !rules.liftBlocked) return;
+
+	// A sibling counts as blocked by a block that would hold it back from the
+	// request the pinned account failed: an account-wide block, or one in a
+	// scope the pinned account is blocked in. A Fable cap on a sibling says
+	// nothing about its Opus quota.
+	const scopes = new Set([...CREDENTIAL_WIDE_BLOCK_SCOPES, ...pinnedBlocks.map(block => block.blockScope)]);
 	const others = auth.oauth
 		.accounts(provider, sessionId)
 		.map(account => account.credentialId)
 		.filter(credentialId => credentialId !== pinned.id);
-	const blocked = new Set(auth.blocks.list(others).map(block => block.credentialId));
-	if (others.some(credentialId => !blocked.has(credentialId))) return;
-	hardPins.lock(auth, provider, sessionId, identityKey);
-	auth.sessions.pin(provider, sessionId, pinned.id);
-	if (ctx.hasUI) ctx.ui.notify(`${provider}: every other account failed too; back on the pinned account.`, "warning");
+	const blocked = new Set(
+		auth.blocks
+			.list(others)
+			.filter(block => scopes.has(block.blockScope))
+			.map(block => block.credentialId),
+	);
+	if (others.every(credentialId => blocked.has(credentialId))) {
+		// Nothing left to fail over to: serve the account the user chose.
+		relock(auth, hardPins, provider, sessionId, pinned);
+		if (!locked && others.length > 0 && ctx.hasUI) {
+			ctx.ui.notify(`${provider}: every other account is blocked too; back on the pinned account.`, "warning");
+		}
+		return;
+	}
+	if (locked) hardPins.unlock(auth, provider, sessionId, true);
+	if (hardPins.announceFailover(provider, sessionId) && ctx.hasUI) {
+		ctx.ui.notify(`${provider}: pinned account hit a limit or auth error; omp stays on the account that takes over.`, "warning");
+	}
+}
+
+/**
+ * Another account took over from the pinned one and has not failed since. A
+ * pinned account whose block expired does not take the session back from it:
+ * that would throw away the prompt cache the new account built up. Once the
+ * account serving fails as well, the recovered pinned account is next.
+ */
+function servedElsewhere(auth: AuthStorage, provider: string, sessionId: string, pinnedId: number): boolean {
+	const active = auth.oauth.accounts(provider, sessionId).find(account => account.active);
+	return active !== undefined && active.credentialId !== pinnedId && auth.blocks.list([active.credentialId]).length === 0;
 }
 
 /**
@@ -363,16 +450,14 @@ function handleProviderError(ctx: ExtensionContext, hardPins: HardPins): void {
  * also clears the block its failure left, so that block cannot move the
  * session once the other accounts' blocks expire.
  */
-function handleProviderSuccess(ctx: ExtensionContext, hardPins: HardPins): void {
-	const provider = ctx.model?.provider;
-	if (!provider) return;
+function handleProviderSuccess(ctx: ExtensionContext, hardPins: HardPins, provider: string): void {
 	const auth = ctx.modelRegistry.authStorage;
 	const sessionId = ctx.sessionManager.getSessionId();
 	const identityKey = hardPins.identityKey(provider, sessionId);
 	if (identityKey === undefined || hardPins.isLocked(provider, sessionId)) return;
 	const active = auth.oauth.accounts(provider, sessionId).find(account => account.active);
 	if (!active || identityKeyOf(auth, provider, active.credentialId) !== identityKey) return;
-	hardPins.lock(auth, provider, sessionId, identityKey);
+	relock(auth, hardPins, provider, sessionId, { id: active.credentialId, identityKey });
 }
 
 /**
@@ -688,6 +773,32 @@ async function runAccountsCommand(
 	);
 }
 
+/** `ui.setStatus` key; omp renders it in the status line's `status` segment, or below the bar. */
+const STATUS_KEY = "account-switcher";
+
+/**
+ * Status-line text: the account serving the current model's provider, marked
+ * `pinned` when it is this session's pin and `failed over` when the pin's
+ * account failed and another one serves. Cleared for providers without OAuth
+ * accounts and before the session has used one. Extensions get no model-change
+ * event, so a model switch shows up at the next turn.
+ */
+function showActiveAccount(ctx: ExtensionContext, hardPins: HardPins): void {
+	if (!ctx.hasUI) return;
+	const provider = ctx.model?.provider;
+	const auth = ctx.modelRegistry.authStorage;
+	const sessionId = ctx.sessionManager.getSessionId();
+	const active = provider ? auth.oauth.accounts(provider, sessionId).find(account => account.active) : undefined;
+	if (!provider || !active) {
+		ctx.ui.setStatus(STATUS_KEY, undefined);
+		return;
+	}
+	const pinKey = hardPins.identityKey(provider, sessionId);
+	const mark =
+		pinKey === undefined ? "" : identityKeyOf(auth, provider, active.credentialId) === pinKey ? " · pinned" : " · failed over";
+	ctx.ui.setStatus(STATUS_KEY, `${formatAccountLabel(active)}${mark}`);
+}
+
 export default function accountSwitcher(pi: ExtensionAPI): void {
 	pi.setLabel("Account Switcher");
 
@@ -727,6 +838,7 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 				await runAccountsCommand(args, ctx, pi, hardPins);
 			} finally {
 				refreshProviderCompletions(ctx.modelRegistry.authStorage);
+				showActiveAccount(ctx, hardPins);
 			}
 		},
 	});
@@ -738,14 +850,36 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 	// A switch, fork, or branch can land on another session id, whose pins are its own.
 	pi.on("session_switch", (_event, ctx) => hardPins.restore(ctx));
 	pi.on("session_branch", (_event, ctx) => hardPins.restore(ctx));
-	// A failed attempt surfaces as a retry announcement, a failed retry saga, or an errored turn.
-	pi.on("auto_retry_start", (_event, ctx) => handleProviderError(ctx, hardPins));
-	pi.on("auto_retry_end", (event, ctx) => {
-		if (!event.success) handleProviderError(ctx, hardPins);
+	// Lift the lock while core decides how to recover from an error on the pinned account.
+	pi.on("assistant_message", (event, ctx) => {
+		if (event.message.stopReason === "error") releaseOnError(ctx, hardPins, event.message.provider);
 	});
 	pi.on("turn_end", (event, ctx) => {
-		if (event.message.role !== "assistant") return;
-		if (event.message.stopReason === "error") handleProviderError(ctx, hardPins);
-		else if (event.message.stopReason !== "aborted") handleProviderSuccess(ctx, hardPins);
+		const message = event.message;
+		if (message.role !== "assistant") return;
+		// Reported before core records the failure: only lift, never lock again here.
+		if (message.stopReason === "error") {
+			settlePin(ctx, hardPins, message.provider, ctx.sessionManager.getSessionId(), {
+				liftBlocked: true,
+				relockHealthy: false,
+			});
+		} else if (message.stopReason !== "aborted") {
+			handleProviderSuccess(ctx, hardPins, message.provider);
+		}
 	});
+	// Reported once core has recorded any failure and chosen how to recover.
+	const settled: SettleRules = { liftBlocked: false, relockHealthy: true };
+	pi.on("auto_retry_start", (_event, ctx) => settlePins(ctx, hardPins, settled));
+	pi.on("auto_retry_end", (_event, ctx) => settlePins(ctx, hardPins, settled));
+	pi.on("agent_end", (_event, ctx) => settlePins(ctx, hardPins, settled));
+	// Registered last so each refresh sees what the handlers above just changed.
+	const refreshStatus = (_event: unknown, ctx: ExtensionContext): void => showActiveAccount(ctx, hardPins);
+	pi.on("session_start", refreshStatus);
+	pi.on("session_switch", refreshStatus);
+	pi.on("session_branch", refreshStatus);
+	pi.on("turn_start", refreshStatus);
+	pi.on("turn_end", refreshStatus);
+	pi.on("auto_retry_start", refreshStatus);
+	pi.on("auto_retry_end", refreshStatus);
+	pi.on("agent_end", refreshStatus);
 }
