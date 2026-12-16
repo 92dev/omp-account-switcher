@@ -34,6 +34,21 @@
  * account blocked → back to the pinned account.
  * The pin is recorded in the session file and re-applied on resume;
  * `/accounts unpin` drops it.
+ *
+ * Subagents follow the session's pin; core copies only the account preference
+ * into a subagent, never the lock. A subagent spawned while the session holds a
+ * pin takes it over ({@link HardPins.inherit}): locked if the parent is locked,
+ * lifted if the parent has failed over. `/accounts` switching or unpinning
+ * applies to every running subagent below the session as well
+ * ({@link followPin}); each one's next request, such as its reply to an IRC
+ * message, goes to the newly pinned account. A request already in flight
+ * finishes on the account it started on. From there each subagent settles its
+ * pin by the same rules on its own: a failover in one session does not move
+ * the others.
+ *
+ * A session an account pool restricts (`task.agentAccountPools`) takes a pin
+ * on one of its pool's accounts and ignores one outside it. Lifting that lock,
+ * on a failover or an unpin, puts the pool back, never all accounts.
  */
 
 import type { SessionRestrictionLease, UsageHistoryEntry } from "@oh-my-pi/pi-ai";
@@ -257,6 +272,13 @@ function identityKeyOf(auth: AuthStorage, provider: string, credentialId: number
 class HardPins {
 	/** `${sessionId}\0${provider}` -> pin. */
 	#pins = new Map<string, { identityKey: string; lease?: SessionRestrictionLease; failoverAnnounced?: true }>();
+	/**
+	 * `${sessionId}\0${provider}` -> the account pool that restricted the
+	 * session before its first lock. A lock replaces the pool's restriction, so
+	 * lifting the lock installs the pool again under `lease`, which this
+	 * session then owns and lifts when it ends.
+	 */
+	#pools = new Map<string, { identityKeys: string[]; lease?: SessionRestrictionLease }>();
 
 	identityKey(provider: string, sessionId: string): string | undefined {
 		return this.#pins.get(`${sessionId}\0${provider}`)?.identityKey;
@@ -279,11 +301,19 @@ class HardPins {
 		return true;
 	}
 
+	/** False when an account pool restricts the session to other accounts. */
+	allows(provider: string, sessionId: string, identityKey: string | null): boolean {
+		const pool = this.#pools.get(`${sessionId}\0${provider}`);
+		return !pool || (identityKey !== null && pool.identityKeys.includes(identityKey));
+	}
+
 	/**
 	 * Restrict the session to the account and clear the account's blocks, so
 	 * that a block found on it later was set by a failure after this call.
+	 * Returns false, changing nothing, for an account outside the session's pool.
 	 */
-	lock(auth: AuthStorage, provider: string, sessionId: string, identityKey: string): void {
+	lock(auth: AuthStorage, provider: string, sessionId: string, identityKey: string): boolean {
+		if (!this.#restrict(auth, provider, sessionId, identityKey)) return false;
 		const target = auth.credentials
 			.snapshot()
 			.credentials.find(entry => entry.provider === provider && entry.identityKey === identityKey);
@@ -292,19 +322,95 @@ class HardPins {
 				auth.blocks.delete(block.credentialId, block.providerKey, block.blockScope);
 			}
 		}
-		// `restrict` replaces an earlier restriction for the same provider and session.
-		const lease = auth.sessions.restrict(provider, sessionId, [identityKey]);
-		this.#pins.set(`${sessionId}\0${provider}`, { identityKey, lease });
+		return true;
 	}
 
-	/** Lift the restriction; with `keepPin` the session still remembers the account. */
+	/**
+	 * Restrict the session to one account. The first time, a restriction this
+	 * plugin did not install is the session's account pool: it is recorded so
+	 * that lifting the lock restores it, and it bounds which account may be pinned.
+	 */
+	#restrict(auth: AuthStorage, provider: string, sessionId: string, identityKey: string): boolean {
+		const key = `${sessionId}\0${provider}`;
+		if (!this.#pins.get(key)?.lease && !this.#pools.has(key)) {
+			const accounts = auth.credentials
+				.snapshot()
+				.credentials.filter(entry => entry.provider === provider && entry.credential.type === "oauth");
+			const permitted = accounts.filter(entry => auth.sessions.permits(provider, sessionId, entry.id));
+			if (permitted.length < accounts.length) {
+				// Accounts the pool names but that are not logged in now cannot be read back, so they are not restored.
+				const identityKeys = permitted.flatMap(entry => (entry.identityKey ? [entry.identityKey] : []));
+				this.#pools.set(key, { identityKeys });
+			}
+		}
+		if (!this.allows(provider, sessionId, identityKey)) return false;
+		// `restrict` replaces an earlier restriction for the same provider and session.
+		const lease = auth.sessions.restrict(provider, sessionId, [identityKey]);
+		this.#pins.set(key, { identityKey, lease });
+		return true;
+	}
+
+	/** Lift the restriction, back to the session's pool if it has one; with `keepPin` the session still remembers the account. */
 	unlock(auth: AuthStorage, provider: string, sessionId: string, keepPin = false): void {
 		const key = `${sessionId}\0${provider}`;
 		const pin = this.#pins.get(key);
 		if (!pin) return;
-		if (pin.lease) auth.sessions.unrestrict(provider, sessionId, pin.lease);
+		if (pin.lease) {
+			const pool = this.#pools.get(key);
+			if (pool) pool.lease = auth.sessions.restrict(provider, sessionId, pool.identityKeys);
+			else auth.sessions.unrestrict(provider, sessionId, pin.lease);
+		}
 		if (!keepPin) this.#pins.delete(key);
 		else if (pin.lease) this.#pins.set(key, { identityKey: pin.identityKey });
+	}
+
+	/**
+	 * Take the pins of the session that spawned this one, for providers this
+	 * session has no pin for: a locked pin is locked here too, a lifted one is
+	 * remembered without the lock. The parent's state is copied once; the two
+	 * pins settle independently from here on.
+	 */
+	inherit(auth: AuthStorage, sessionId: string, parent: HardPins, parentSessionId: string): void {
+		for (const provider of parent.providers(parentSessionId)) {
+			const identityKey = parent.identityKey(provider, parentSessionId);
+			if (identityKey === undefined || this.identityKey(provider, sessionId) !== undefined) continue;
+			this.follow(auth, provider, sessionId, identityKey, parent.isLocked(provider, parentSessionId));
+		}
+	}
+
+	/**
+	 * Replace this session's pin for `provider` with the one a parent session
+	 * holds; `null` drops it. `locked` restricts the session to the account and
+	 * makes it the account the session's next request resolves. Returns whether
+	 * the session now holds the pin.
+	 */
+	follow(auth: AuthStorage, provider: string, sessionId: string, identityKey: string | null, locked: boolean): boolean {
+		this.unlock(auth, provider, sessionId);
+		if (identityKey === null) return false;
+		const pinned = auth.credentials
+			.snapshot()
+			.credentials.find(entry => entry.provider === provider && entry.identityKey === identityKey);
+		// With the old lock gone, `permits` answers for the session's account pool, if any.
+		if (pinned?.credential.type !== "oauth" || !auth.sessions.permits(provider, sessionId, pinned.id)) return false;
+		if (!locked) {
+			this.#pins.set(`${sessionId}\0${provider}`, { identityKey });
+			return true;
+		}
+		// No block clearing, unlike {@link lock}: the parent's lock already decided about them.
+		this.#restrict(auth, provider, sessionId, identityKey);
+		auth.sessions.pin(provider, sessionId, pinned.id);
+		return true;
+	}
+
+	/** Lift every restriction this session holds; the auth store keeps restrictions until their owner lifts them. */
+	release(auth: AuthStorage, sessionId: string): void {
+		for (const provider of this.providers(sessionId)) this.unlock(auth, provider, sessionId);
+		const prefix = `${sessionId}\0`;
+		for (const [key, pool] of this.#pools) {
+			if (!key.startsWith(prefix)) continue;
+			if (pool.lease) auth.sessions.unrestrict(key.slice(prefix.length), sessionId, pool.lease);
+			this.#pools.delete(key);
+		}
 	}
 
 	/** Re-apply the pins recorded in the session file. The last entry per provider wins. */
@@ -331,6 +437,53 @@ class HardPins {
 			this.lock(auth, provider, sessionId, identityKey);
 		}
 	}
+}
+
+/**
+ * Every live session in this process, by its pins. omp imports the plugin once
+ * and runs its factory per session, subagents included, so this is how a
+ * subagent finds the pins of the session that spawned it.
+ */
+const liveSessions = new Map<HardPins, ExtensionContext["sessionManager"]>();
+
+/**
+ * The live session that spawned this one: a subagent's session header names
+ * the parent's session file. A parent without a session file (`--no-session`)
+ * passes none, so its subagents start without its pins.
+ */
+function findParent(ctx: ExtensionContext): { pins: HardPins; sessionId: string } | undefined {
+	const parentFile = ctx.sessionManager.getHeader()?.parentSession;
+	if (!parentFile) return undefined;
+	for (const [pins, sessionManager] of liveSessions) {
+		if (sessionManager !== ctx.sessionManager && sessionManager.getSessionFile() === parentFile) {
+			return { pins, sessionId: sessionManager.getSessionId() };
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Give every running subagent below `root`, at any depth, the pin `root` now
+ * holds for `provider` (`null` after an unpin). Returns how many took it.
+ */
+function followPin(
+	auth: AuthStorage,
+	root: ExtensionContext["sessionManager"],
+	provider: string,
+	identityKey: string | null,
+): number {
+	let followed = 0;
+	const parents = [root];
+	for (let parent = parents.pop(); parent; parent = parents.pop()) {
+		const parentFile = parent.getSessionFile();
+		if (!parentFile) continue;
+		for (const [pins, sessionManager] of liveSessions) {
+			if (sessionManager === parent || sessionManager.getHeader()?.parentSession !== parentFile) continue;
+			if (pins.follow(auth, provider, sessionManager.getSessionId(), identityKey, true)) followed += 1;
+			parents.push(sessionManager);
+		}
+	}
+	return followed;
 }
 
 /** Block scopes that hold a credential back from every request, whatever model it is for. */
@@ -414,10 +567,14 @@ function settlePin(ctx: ExtensionContext, hardPins: HardPins, provider: string, 
 	// scope the pinned account is blocked in. A Fable cap on a sibling says
 	// nothing about its Opus quota.
 	const scopes = new Set([...CREDENTIAL_WIDE_BLOCK_SCOPES, ...pinnedBlocks.map(block => block.blockScope)]);
+	// Only accounts the session's pool admits can take over.
 	const others = auth.oauth
 		.accounts(provider, sessionId)
 		.map(account => account.credentialId)
-		.filter(credentialId => credentialId !== pinned.id);
+		.filter(
+			credentialId =>
+				credentialId !== pinned.id && hardPins.allows(provider, sessionId, identityKeyOf(auth, provider, credentialId)),
+		);
 	const blocked = new Set(
 		auth.blocks
 			.list(others)
@@ -639,8 +796,9 @@ function unpinAccounts(pi: ExtensionAPI, ctx: ExtensionCommandContext, hardPins:
 	for (const provider of targets) {
 		hardPins.unlock(auth, provider, sessionId);
 		pi.appendEntry<HardPinEntry>(HARD_PIN_ENTRY, { provider, identityKey: null });
+		followPin(auth, ctx.sessionManager, provider, null);
 	}
-	notify(ctx, `${targets.join(", ")}: unpinned; omp may switch accounts again.`);
+	notify(ctx, `${targets.join(", ")}: unpinned, running subagents included; omp may switch accounts again.`);
 }
 
 async function runAccountsCommand(
@@ -757,6 +915,8 @@ async function runAccountsCommand(
 	if (identityKey !== previousKey) {
 		pi.appendEntry<HardPinEntry>(HARD_PIN_ENTRY, { provider: target.provider, identityKey });
 	}
+	const subagents = followPin(auth, ctx.sessionManager, target.provider, identityKey);
+	const subagentNote = subagents > 0 ? ` ${subagents} running subagent${subagents === 1 ? "" : "s"} switched too.` : "";
 
 	const modelProvider = ctx.model?.provider;
 	const suffix =
@@ -766,14 +926,14 @@ async function runAccountsCommand(
 	if (identityKey === null) {
 		notify(
 			ctx,
-			`${target.provider}: pinned ${chosen.label}, but it has no account identity to lock on; omp may still switch away${suffix}.`,
+			`${target.provider}: pinned ${chosen.label}, but it has no account identity to lock on; omp may still switch away${suffix}.${subagentNote}`,
 			"warning",
 		);
 		return;
 	}
 	notify(
 		ctx,
-		`${target.provider}: pinned ${chosen.label}; omp stays on it until it fails${suffix}. /accounts unpin drops the pin.`,
+		`${target.provider}: pinned ${chosen.label}; omp stays on it until it fails${suffix}.${subagentNote} /accounts unpin drops the pin.`,
 	);
 }
 
@@ -869,8 +1029,17 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
-		refreshProviderCompletions(ctx.modelRegistry.authStorage);
+		const auth = ctx.modelRegistry.authStorage;
+		refreshProviderCompletions(auth);
 		hardPins.restore(ctx);
+		const parent = findParent(ctx);
+		if (parent) hardPins.inherit(auth, ctx.sessionManager.getSessionId(), parent.pins, parent.sessionId);
+		liveSessions.set(hardPins, ctx.sessionManager);
+	});
+	// A finished subagent's restrictions would otherwise stay in the auth store for the life of the process.
+	pi.on("session_shutdown", (_event, ctx) => {
+		liveSessions.delete(hardPins);
+		hardPins.release(ctx.modelRegistry.authStorage, ctx.sessionManager.getSessionId());
 	});
 	// A switch, fork, or branch can land on another session id, whose pins are its own.
 	pi.on("session_switch", (_event, ctx) => hardPins.restore(ctx));
