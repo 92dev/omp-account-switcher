@@ -1083,9 +1083,9 @@ const resolvedAhead = new Set<string>();
 /**
  * Status-line text: the account serving the current model's provider, marked
  * `pinned` when it is this session's pin and `failed over` when the pin's
- * account failed and another one serves. Cleared for providers without OAuth
- * accounts. Extensions get no model-change event, so a model switch shows up
- * at the next turn.
+ * account failed and another one serves. Empty for providers without OAuth
+ * accounts. Extensions hear of no `/model` switch: the status follows one at
+ * the next turn's start, before its request goes out.
  *
  * Before the session's first request no account is active yet: core picks one
  * when the request resolves its key, ranking the accounts by usage. Only that
@@ -1234,6 +1234,8 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 	pi.on("session_start", refreshStatus);
 	pi.on("session_switch", refreshStatus);
 	pi.on("session_branch", refreshStatus);
+	// A retry fallback moved the turn to another model, possibly on another provider.
+	pi.on("retry_fallback_applied", refreshStatus);
 	pi.on("turn_start", refreshStatus);
 	pi.on("turn_end", refreshStatus);
 	pi.on("auto_retry_start", refreshStatus);
