@@ -41,10 +41,16 @@
  * lifted if the parent has failed over. `/accounts` switching or unpinning
  * applies to every running subagent below the session as well
  * ({@link followPin}); each one's next request, such as its reply to an IRC
- * message, goes to the newly pinned account. A request already in flight
- * finishes on the account it started on. From there each subagent settles its
- * pin by the same rules on its own: a failover in one session does not move
- * the others.
+ * message, goes to the newly pinned account. From there each subagent settles
+ * its pin by the same rules on its own: a failover in one session does not
+ * move the others.
+ *
+ * A switch works while the agent runs. A request already in flight finishes on
+ * the account it started on, and core attributes its failure to whichever
+ * account the session has pinned by then, so a switch picked during a request
+ * waits in the session's {@link SwitchQueue} until that request is settled.
+ * The session's next request then uses the new account. Each subagent has its
+ * own queue, so none waits for another session's request.
  *
  * A session an account pool restricts (`task.agentAccountPools`) takes a pin
  * on one of its pool's accounts and ignores one outside it. Lifting that lock,
@@ -317,11 +323,7 @@ class HardPins {
 		const target = auth.credentials
 			.snapshot()
 			.credentials.find(entry => entry.provider === provider && entry.identityKey === identityKey);
-		if (target) {
-			for (const block of auth.blocks.list([target.id])) {
-				auth.blocks.delete(block.credentialId, block.providerKey, block.blockScope);
-			}
-		}
+		if (target) clearBlocks(auth, target.id);
 		return true;
 	}
 
@@ -382,16 +384,21 @@ class HardPins {
 	 * Replace this session's pin for `provider` with the one a parent session
 	 * holds; `null` drops it. `locked` restricts the session to the account and
 	 * makes it the account the session's next request resolves. Returns whether
-	 * the session now holds the pin.
+	 * the session now holds the pin. An account logged out since it was picked
+	 * leaves the session's pin as it is.
 	 */
 	follow(auth: AuthStorage, provider: string, sessionId: string, identityKey: string | null, locked: boolean): boolean {
-		this.unlock(auth, provider, sessionId);
-		if (identityKey === null) return false;
+		if (identityKey === null) {
+			this.unlock(auth, provider, sessionId);
+			return false;
+		}
 		const pinned = auth.credentials
 			.snapshot()
 			.credentials.find(entry => entry.provider === provider && entry.identityKey === identityKey);
+		if (pinned?.credential.type !== "oauth") return false;
+		this.unlock(auth, provider, sessionId);
 		// With the old lock gone, `permits` answers for the session's account pool, if any.
-		if (pinned?.credential.type !== "oauth" || !auth.sessions.permits(provider, sessionId, pinned.id)) return false;
+		if (!auth.sessions.permits(provider, sessionId, pinned.id)) return false;
 		if (!locked) {
 			this.#pins.set(`${sessionId}\0${provider}`, { identityKey });
 			return true;
@@ -439,48 +446,132 @@ class HardPins {
 	}
 }
 
+function clearBlocks(auth: AuthStorage, credentialId: number): void {
+	for (const block of auth.blocks.list([credentialId])) {
+		auth.blocks.delete(block.credentialId, block.providerKey, block.blockScope);
+	}
+}
+
+interface QueuedSwitch {
+	/** The account to pin; `null` for one without an identity to lock on. */
+	identityKey: string | null;
+	/** Account name for the status line. */
+	name: string;
+	/** Runs once, with the context of the event that settled the request. */
+	apply: (ctx: ExtensionContext) => void;
+}
+
+/**
+ * One session's account switches that wait for its request in flight, at most
+ * one per provider: a later pick replaces an earlier one.
+ */
+class SwitchQueue {
+	/**
+	 * Provider of the request in flight. Set until the reply has succeeded or
+	 * core has recorded its failure; not set while tools run.
+	 */
+	#requestProvider: string | undefined;
+	#queued = new Map<string, QueuedSwitch>();
+
+	requestStarted(provider: string | undefined): void {
+		this.#requestProvider = provider;
+	}
+
+	isBusy(provider: string): boolean {
+		return this.#requestProvider === provider;
+	}
+
+	add(provider: string, entry: QueuedSwitch): void {
+		this.#queued.set(provider, entry);
+	}
+
+	/** Drop the queued switch for `provider`, if any. */
+	cancel(provider: string): void {
+		this.#queued.delete(provider);
+	}
+
+	get(provider: string): QueuedSwitch | undefined {
+		return this.#queued.get(provider);
+	}
+
+	entries(): [provider: string, entry: QueuedSwitch][] {
+		return [...this.#queued];
+	}
+
+	/** The request in flight is settled: apply what waited for it. */
+	requestSettled(ctx: ExtensionContext): void {
+		this.#requestProvider = undefined;
+		const entries = [...this.#queued.values()];
+		this.#queued.clear();
+		for (const entry of entries) entry.apply(ctx);
+	}
+
+	/** The session was replaced: its request and queued switches are gone with it. */
+	reset(): void {
+		this.#requestProvider = undefined;
+		this.#queued.clear();
+	}
+}
+
+interface LiveSession {
+	sessionManager: ExtensionContext["sessionManager"];
+	queue: SwitchQueue;
+}
+
 /**
  * Every live session in this process, by its pins. omp imports the plugin once
  * and runs its factory per session, subagents included, so this is how a
  * subagent finds the pins of the session that spawned it.
  */
-const liveSessions = new Map<HardPins, ExtensionContext["sessionManager"]>();
+const liveSessions = new Map<HardPins, LiveSession>();
 
 /**
  * The live session that spawned this one: a subagent's session header names
  * the parent's session file. A parent without a session file (`--no-session`)
  * passes none, so its subagents start without its pins.
  */
-function findParent(ctx: ExtensionContext): { pins: HardPins; sessionId: string } | undefined {
+function findParent(ctx: ExtensionContext): { pins: HardPins; queue: SwitchQueue; sessionId: string } | undefined {
 	const parentFile = ctx.sessionManager.getHeader()?.parentSession;
 	if (!parentFile) return undefined;
-	for (const [pins, sessionManager] of liveSessions) {
+	for (const [pins, { sessionManager, queue }] of liveSessions) {
 		if (sessionManager !== ctx.sessionManager && sessionManager.getSessionFile() === parentFile) {
-			return { pins, sessionId: sessionManager.getSessionId() };
+			return { pins, queue, sessionId: sessionManager.getSessionId() };
 		}
 	}
 	return undefined;
 }
 
 /**
- * Give every running subagent below `root`, at any depth, the pin `root` now
- * holds for `provider` (`null` after an unpin). Returns how many took it.
+ * Give every running subagent below `root`, at any depth, the pin picked for
+ * `root` and `provider` (`null` after an unpin). A subagent with a request in
+ * flight takes it once that request is settled; an unpin leaves the session on
+ * its account, so it never has to wait. Returns how many take the pin.
  */
 function followPin(
 	auth: AuthStorage,
 	root: ExtensionContext["sessionManager"],
 	provider: string,
 	identityKey: string | null,
+	name = "",
 ): number {
 	let followed = 0;
 	const parents = [root];
 	for (let parent = parents.pop(); parent; parent = parents.pop()) {
 		const parentFile = parent.getSessionFile();
 		if (!parentFile) continue;
-		for (const [pins, sessionManager] of liveSessions) {
+		for (const [pins, { sessionManager, queue }] of liveSessions) {
 			if (sessionManager === parent || sessionManager.getHeader()?.parentSession !== parentFile) continue;
-			if (pins.follow(auth, provider, sessionManager.getSessionId(), identityKey, true)) followed += 1;
 			parents.push(sessionManager);
+			const sessionId = sessionManager.getSessionId();
+			queue.cancel(provider);
+			if (identityKey !== null && queue.isBusy(provider)) {
+				queue.add(provider, {
+					identityKey,
+					name,
+					apply: () => void pins.follow(auth, provider, sessionId, identityKey, true),
+				});
+				if (pins.allows(provider, sessionId, identityKey)) followed += 1;
+			} else if (pins.follow(auth, provider, sessionId, identityKey, true)) followed += 1;
 		}
 	}
 	return followed;
@@ -684,7 +775,7 @@ function matchAccounts(accounts: readonly Account[], selector: string): Account[
 }
 
 /** Single-line feedback. `ui.notify` renders a status line, so it must stay one line. */
-function notify(ctx: ExtensionCommandContext, message: string, level: "info" | "warning" | "error" = "info"): void {
+function notify(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "info"): void {
 	if (ctx.hasUI) ctx.ui.notify(message, level);
 	else process.stderr.write(`${message}\n`);
 }
@@ -783,17 +874,28 @@ async function showAccountInfo(ctx: ExtensionCommandContext, hardPins: HardPins)
 	);
 }
 
-/** `/accounts unpin [provider]`: drop this session's pin for one provider, or for all of them. */
-function unpinAccounts(pi: ExtensionAPI, ctx: ExtensionCommandContext, hardPins: HardPins, providerArg?: string): void {
+/**
+ * `/accounts unpin [provider]`: drop this session's pin for one provider, or
+ * for all of them, along with any switch still queued. Safe during a request:
+ * the session stays on the account serving it, only the lock goes.
+ */
+function unpinAccounts(
+	pi: ExtensionAPI,
+	ctx: ExtensionCommandContext,
+	hardPins: HardPins,
+	queue: SwitchQueue,
+	providerArg?: string,
+): void {
 	const auth = ctx.modelRegistry.authStorage;
 	const sessionId = ctx.sessionManager.getSessionId();
-	const pinned = hardPins.providers(sessionId);
+	const pinned = [...new Set([...hardPins.providers(sessionId), ...queue.entries().map(([provider]) => provider)])];
 	const targets = providerArg ? pinned.filter(provider => provider.toLowerCase() === providerArg.toLowerCase()) : pinned;
 	if (targets.length === 0) {
 		notify(ctx, providerArg ? `No pinned account for "${providerArg}" in this session.` : "No pinned accounts in this session.", "warning");
 		return;
 	}
 	for (const provider of targets) {
+		queue.cancel(provider);
 		hardPins.unlock(auth, provider, sessionId);
 		pi.appendEntry<HardPinEntry>(HARD_PIN_ENTRY, { provider, identityKey: null });
 		followPin(auth, ctx.sessionManager, provider, null);
@@ -801,11 +903,43 @@ function unpinAccounts(pi: ExtensionAPI, ctx: ExtensionCommandContext, hardPins:
 	notify(ctx, `${targets.join(", ")}: unpinned, running subagents included; omp may switch accounts again.`);
 }
 
+/**
+ * Lock and pin the account for this session, and record the pin in the session
+ * file. Returns false, leaving the session as it was, when the account is no
+ * longer stored or the session's account pool does not admit it.
+ */
+function applySwitch(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	hardPins: HardPins,
+	provider: string,
+	credentialId: number,
+	identityKey: string | null,
+): boolean {
+	const auth = ctx.modelRegistry.authStorage;
+	const sessionId = ctx.sessionManager.getSessionId();
+	const stored = auth.credentials.snapshot().credentials;
+	if (!stored.some(entry => entry.provider === provider && entry.id === credentialId)) return false;
+	// Lock before pinning: a session locked to another account refuses a pin
+	// outside its restriction.
+	const previousKey = hardPins.identityKey(provider, sessionId);
+	if (identityKey === null) hardPins.unlock(auth, provider, sessionId);
+	else if (!hardPins.lock(auth, provider, sessionId, identityKey)) return false;
+	if (!auth.sessions.pin(provider, sessionId, credentialId)) {
+		if (previousKey !== undefined) hardPins.lock(auth, provider, sessionId, previousKey);
+		else hardPins.unlock(auth, provider, sessionId);
+		return false;
+	}
+	if (identityKey !== previousKey) pi.appendEntry<HardPinEntry>(HARD_PIN_ENTRY, { provider, identityKey });
+	return true;
+}
+
 async function runAccountsCommand(
 	args: string,
 	ctx: ExtensionCommandContext,
 	pi: ExtensionAPI,
 	hardPins: HardPins,
+	queue: SwitchQueue,
 ): Promise<void> {
 	const tokens = args.trim().split(/\s+/).filter(Boolean);
 	// Inspect the live session selection without resolving, refreshing, or
@@ -821,19 +955,9 @@ async function runAccountsCommand(
 	if (tokens[0]?.toLowerCase() === "switch" || tokens[0]?.toLowerCase() === "list") tokens.shift();
 	const [providerArg, selectorArg] = tokens;
 
-	// Refuse before any prompting: the sticky credential is what the NEXT
-	// request reads, so a mid-turn switch would quietly apply to a turn the
-	// user is not looking at. Core's `/session pin` refuses for the same
-	// reason — and bailing here avoids walking the user through a selector
-	// whose result we would then throw away.
-	if (!ctx.isIdle()) {
-		notify(ctx, "Cannot switch accounts while the agent is streaming. Wait for the turn to finish.", "warning");
-		return;
-	}
-
 	if (tokens[0]?.toLowerCase() === "unpin") {
 		if (tokens.length > 2) notify(ctx, "Usage: /accounts unpin [provider]", "warning");
-		else unpinAccounts(pi, ctx, hardPins, tokens[1]);
+		else unpinAccounts(pi, ctx, hardPins, queue, tokens[1]);
 		return;
 	}
 
@@ -900,23 +1024,36 @@ async function runAccountsCommand(
 	}
 	if (!chosen) return;
 
-	// Lock before pinning: a session locked to another account refuses a pin
-	// outside its restriction.
-	const identityKey = identityKeyOf(auth, target.provider, chosen.credentialId);
-	const previousKey = hardPins.identityKey(target.provider, sessionId);
-	if (identityKey !== null) hardPins.lock(auth, target.provider, sessionId, identityKey);
-	else hardPins.unlock(auth, target.provider, sessionId);
-	if (!auth.sessions.pin(target.provider, sessionId, chosen.credentialId)) {
-		if (previousKey !== undefined) hardPins.lock(auth, target.provider, sessionId, previousKey);
-		else hardPins.unlock(auth, target.provider, sessionId);
-		notify(ctx, `${chosen.label} is no longer available to pin for ${target.provider}.`, "error");
+	const { provider } = target;
+	const { credentialId, label } = chosen;
+	const identityKey = identityKeyOf(auth, provider, credentialId);
+	const unavailable = `${label} is not available to pin for ${provider}; the account is unchanged.`;
+	// Checked only now: a request may have started or ended during the refresh and the selectors.
+	const queued = !ctx.isIdle() && queue.isBusy(provider);
+	queue.cancel(provider);
+	if (queued) {
+		// Subagents may take the pin before this session does, and following a pin clears no blocks.
+		clearBlocks(auth, credentialId);
+		queue.add(provider, {
+			identityKey,
+			name: accountName(chosen),
+			apply: settledCtx => {
+				if (applySwitch(pi, settledCtx, hardPins, provider, credentialId, identityKey)) {
+					notify(settledCtx, `${provider}: now on ${label}.`);
+				} else notify(settledCtx, unavailable, "error");
+			},
+		});
+	} else if (!applySwitch(pi, ctx, hardPins, provider, credentialId, identityKey)) {
+		notify(ctx, unavailable, "error");
 		return;
 	}
-	if (identityKey !== previousKey) {
-		pi.appendEntry<HardPinEntry>(HARD_PIN_ENTRY, { provider: target.provider, identityKey });
+	const subagents = followPin(auth, ctx.sessionManager, provider, identityKey, accountName(chosen));
+	const subagentNote =
+		subagents > 0 ? ` ${subagents} running subagent${subagents === 1 ? " switches" : "s switch"} too.` : "";
+	if (queued) {
+		notify(ctx, `${provider}: ${label} queued; the current response finishes first, the next request uses it.${subagentNote}`);
+		return;
 	}
-	const subagents = followPin(auth, ctx.sessionManager, target.provider, identityKey);
-	const subagentNote = subagents > 0 ? ` ${subagents} running subagent${subagents === 1 ? "" : "s"} switched too.` : "";
 
 	const modelProvider = ctx.model?.provider;
 	const suffix =
@@ -957,7 +1094,7 @@ const resolvedAhead = new Set<string>();
  * records the account as the session's (automatic) choice, which the first
  * request then keeps, like any account it picked itself.
  */
-function showActiveAccount(ctx: ExtensionContext, hardPins: HardPins): void {
+function showActiveAccount(ctx: ExtensionContext, hardPins: HardPins, queue: SwitchQueue): void {
 	if (!ctx.hasUI) return;
 	const model = ctx.model;
 	const auth = ctx.modelRegistry.authStorage;
@@ -974,14 +1111,15 @@ function showActiveAccount(ctx: ExtensionContext, hardPins: HardPins): void {
 			void ctx.modelRegistry
 				.getApiKeyWithCredentialForProvider(model.provider, sessionId, { modelId: model.id, baseUrl: model.baseUrl })
 				.catch(() => undefined)
-				.then(() => showActiveAccount(ctx, hardPins));
+				.then(() => showActiveAccount(ctx, hardPins, queue));
 		}
 		return;
 	}
 	const pinKey = hardPins.identityKey(model.provider, sessionId);
 	const mark =
 		pinKey === undefined ? "" : identityKeyOf(auth, model.provider, active.credentialId) === pinKey ? " · pinned" : " · failed over";
-	ctx.ui.setStatus(STATUS_KEY, `${accountName(active)}${mark}`);
+	const next = queue.get(model.provider);
+	ctx.ui.setStatus(STATUS_KEY, `${accountName(active)}${next ? ` → ${next.name} queued` : mark}`);
 }
 
 export default function accountSwitcher(pi: ExtensionAPI): void {
@@ -991,6 +1129,7 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 	// the auth store, so it is snapshotted per session binding: on session
 	// start and after each run (a `/login` between runs shows up next time).
 	const hardPins = new HardPins();
+	const queue = new SwitchQueue();
 	let providerCompletions: string[] = [];
 	const refreshProviderCompletions = (auth: AuthStorage): void => {
 		providerCompletions = Object.keys(auth.credentials.all())
@@ -1020,10 +1159,10 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 		},
 		handler: async (args, ctx) => {
 			try {
-				await runAccountsCommand(args, ctx, pi, hardPins);
+				await runAccountsCommand(args, ctx, pi, hardPins, queue);
 			} finally {
 				refreshProviderCompletions(ctx.modelRegistry.authStorage);
-				showActiveAccount(ctx, hardPins);
+				showActiveAccount(ctx, hardPins, queue);
 			}
 		},
 	});
@@ -1033,20 +1172,40 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 		refreshProviderCompletions(auth);
 		hardPins.restore(ctx);
 		const parent = findParent(ctx);
-		if (parent) hardPins.inherit(auth, ctx.sessionManager.getSessionId(), parent.pins, parent.sessionId);
-		liveSessions.set(hardPins, ctx.sessionManager);
+		if (parent) {
+			const sessionId = ctx.sessionManager.getSessionId();
+			hardPins.inherit(auth, sessionId, parent.pins, parent.sessionId);
+			// No request here yet, so nothing to wait for.
+			for (const [provider, { identityKey }] of parent.queue.entries()) {
+				hardPins.follow(auth, provider, sessionId, identityKey, true);
+			}
+		}
+		liveSessions.set(hardPins, { sessionManager: ctx.sessionManager, queue });
 	});
 	// A finished subagent's restrictions would otherwise stay in the auth store for the life of the process.
 	pi.on("session_shutdown", (_event, ctx) => {
 		liveSessions.delete(hardPins);
+		queue.reset();
 		hardPins.release(ctx.modelRegistry.authStorage, ctx.sessionManager.getSessionId());
 	});
 	// A switch, fork, or branch can land on another session id, whose pins are its own.
-	pi.on("session_switch", (_event, ctx) => hardPins.restore(ctx));
-	pi.on("session_branch", (_event, ctx) => hardPins.restore(ctx));
-	// Lift the lock while core decides how to recover from an error on the pinned account.
+	const enterSession = (_event: unknown, ctx: ExtensionContext): void => {
+		queue.reset();
+		hardPins.restore(ctx);
+	};
+	pi.on("session_switch", enterSession);
+	pi.on("session_branch", enterSession);
+	pi.on("turn_start", (_event, ctx) => queue.requestStarted(ctx.model?.provider));
+	// Core awaits this between the end of the reply and its tool calls, so a
+	// queued switch is in place before the next request resolves its account.
 	pi.on("assistant_message", (event, ctx) => {
+		// Lift the lock while core decides how to recover from an error on the pinned
+		// account; queued switches wait until it has recorded the error.
 		if (event.message.stopReason === "error") releaseOnError(ctx, hardPins, event.message.provider);
+		else {
+			queue.requestSettled(ctx);
+			showActiveAccount(ctx, hardPins, queue);
+		}
 	});
 	pi.on("turn_end", (event, ctx) => {
 		const message = event.message;
@@ -1063,11 +1222,15 @@ export default function accountSwitcher(pi: ExtensionAPI): void {
 	});
 	// Reported once core has recorded any failure and chosen how to recover.
 	const settled: SettleRules = { liftBlocked: false, relockHealthy: true };
-	pi.on("auto_retry_start", (_event, ctx) => settlePins(ctx, hardPins, settled));
+	const settleRequest = (_event: unknown, ctx: ExtensionContext): void => {
+		settlePins(ctx, hardPins, settled);
+		queue.requestSettled(ctx);
+	};
+	pi.on("auto_retry_start", settleRequest);
 	pi.on("auto_retry_end", (_event, ctx) => settlePins(ctx, hardPins, settled));
-	pi.on("agent_end", (_event, ctx) => settlePins(ctx, hardPins, settled));
+	pi.on("agent_end", settleRequest);
 	// Registered last so each refresh sees what the handlers above just changed.
-	const refreshStatus = (_event: unknown, ctx: ExtensionContext): void => showActiveAccount(ctx, hardPins);
+	const refreshStatus = (_event: unknown, ctx: ExtensionContext): void => showActiveAccount(ctx, hardPins, queue);
 	pi.on("session_start", refreshStatus);
 	pi.on("session_switch", refreshStatus);
 	pi.on("session_branch", refreshStatus);
